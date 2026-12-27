@@ -24,15 +24,16 @@ github://<org>/<repo>     a single repository
 | Key                | Default                  | Description                                          |
 |--------------------|--------------------------|------------------------------------------------------|
 | `app_id`           |                          | GitHub App ID — enables App authentication           |
-| `private_key`      |                          | path to the App's private key (PEM)                  |
-| `private_key_pem`  |                          | the App's private key inline, alternative to a path  |
+| `private_key`      |                          | path to the App's private key (PEM), or the key      |
+| `private_key_pem`  |                          | the key too, but `plakar source show` displays it    |
 | `installation_id`  | auto-discovered          | App installation id, if you want to pin it           |
 | `token`            | `$GITHUB_TOKEN`          | static token (PAT); ignored when `app_id` is set     |
-| `api_url`          | `https://api.github.com` | API base URL, for GitHub Enterprise Server           |
+| `api_url`          | `https://api.github.com` | `https://<host>/api/v3` for GitHub Enterprise Server |
 | `cache_dir`        | throwaway temp dir       | persistent mirror cache, enables incremental fetches |
 | `include_forks`    | `true`                   | include forked repositories                          |
 | `include_archived` | `true`                   | include archived repositories                        |
 | `metadata`         | `true`                   | dump per-repo API metadata JSON                      |
+| `timeout`          | `1h`                     | longest time to update a repository, ×4 to clone it  |
 
 ### GitHub App authentication (recommended for organizations)
 
@@ -67,6 +68,8 @@ exact set of repositories the installation grants access to.
 For quick setups and personal accounts: a fine-grained PAT with
 **Contents: read** and **Metadata: read** (or a classic PAT with the
 `repo` scope), passed as `token=`. Omit entirely for public repositories.
+The private repositories of a personal account are only listed with a token
+of its owner.
 
 ## Usage
 
@@ -90,29 +93,66 @@ repository:
 
 ```sh
 plakar at /path/to/kloset restore -to /tmp/restore <snapshot>
-cd /tmp/restore/*/myrepo.git
-git push --mirror https://github.com/MY_ORG/myrepo.git
+cd /tmp/restore/myrepo.git
+git push https://github.com/MY_ORG/myrepo.git 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
 ```
+
+`git push --mirror` works too with other servers, but GitHub rejects the
+`refs/pull/*` refs that a mirror contains.
+
+### Failures
+
+A repository that can't be updated is reported as an error on `/<repo>.git`.
+The snapshot then holds its previous state if there is a sound mirror in
+`cache_dir`, or nothing of it; the other repositories are backed up as usual.
+Plakar prints `backup completed with N errors` but **exits with status 0**, so
+check its output if you run it from a script. A repository the credential no
+longer gives access to isn't listed, hence not reported: compare the number of
+repositories too, and try a restore from time to time.
+
+The backup fails, and leaves no snapshot, when repositories can't be listed,
+when there are none, and when none could be updated, even if `cache_dir` holds
+their previous state. Failed requests aren't retried. If a huge repository
+can't be cloned within four hours, raise `timeout`.
+
+### What is not included
+
+Git LFS objects, wikis, issues, pull request discussions and release assets.
 
 ## Build and install
 
 ```sh
-make            # builds the github-importer binary (CGO_ENABLED=0 recommended)
+make            # builds the github-importer binary
+make test       # needs git, to serve the test repositories
 make install    # packages with `plakar pkg create` and installs with `plakar pkg add`
+
+# plakar >= v1.1.5 only installs signed packages unless told otherwise
+make install ADDFLAGS=-allow-unsigned
 ```
 
-Requires Go ≥ 1.25 and Plakar ≥ v1.1.x (plugin API v1.1.0).
+Requires Go ≥ 1.26 and Plakar ≥ v1.1.x (plugin API v1.1.0).
 
 ## Implementation notes
 
 - With a persistent `cache_dir`, each run only fetches new git objects
-  (`+refs/*:refs/*`, forced, pruned), so backups after the first one are
+  (`refs/*:refs/*`, forced, pruned), so backups after the first one are
   fast and cheap.
-- Plakar runs two instances of the importer for a single backup (scan and
-  content passes): mirror updates are serialized with a per-repository
-  file lock so both instances can share the cache safely.
+- The connector asks Plakar for a single pass (`FLAG_STREAM`), so the
+  progress display has no totals. A per-repository file lock serializes
+  backups that share a `cache_dir`.
+- Use one `cache_dir` per organization: two repositories of the same name
+  would otherwise replace each other in the cache and be cloned again on
+  every run.
+- `cache_dir` holds unencrypted copies of the repositories, including those
+  since deleted from GitHub: protect it, and empty it at will.
+- After each update, the checksums of the packs are verified and every ref must
+  lead to an object, otherwise the repository is cloned again. The history
+  itself isn't walked: run `git fsck` on what you restore. Mirrors made by
+  v0.2.0 may lack objects, so empty `cache_dir` when upgrading from it.
+- Without `cache_dir`, mirrors go to a `plakar-github-*` directory in
+  `$TMPDIR`, that remains if the backup is killed.
 - go-git's transient files (`tmp_pack_*`, `*.lock`) are excluded from
-  snapshots.
+  snapshots, and the former are deleted from the cache.
 - Empty repositories are kept as empty bare repos so they still appear in
   the snapshot.
 
